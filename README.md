@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="docs/head.png" alt="BabyCam — local baby monitor for SONOFF CAM-PT2" width="100%">
+</p>
+
 # BabyCam
 
-A small Android app. One APK runs on Android 6 through 16+ (minSdk 23, targetSdk 30), on old and new phones alike. that uses a SONOFF CAM-PT2 as a baby monitor over the local network. It doesn't use the eWeLink cloud.
+A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local network, without the eWeLink cloud. One APK runs on Android 6 through 16+ (minSdk 23, targetSdk 30), on old and new phones alike.
 
 | Feature | How |
 |---|---|
@@ -11,6 +15,12 @@ A small Android app. One APK runs on Android 6 through 16+ (minSdk 23, targetSdk
 | Night vision | ONVIF Imaging IR-cut filter: Auto / Night (IR) / Day (colour), with a PTZ IR-lamp fallback |
 | Talk | Hold to talk over the ONVIF backchannel. On cameras without one (like the CAM-PT2 today), the button hands over to eWeLink (see below). |
 | Safety | Beeps on the alarm channel if the camera has been unreachable for more than 20 s. Reconnects automatically. |
+
+## Screenshot
+
+<p align="center">
+  <img src="docs/screen.jpg" alt="BabyCam live view with sound, talk, night vision and pan/tilt controls" width="320">
+</p>
 
 ## Setup
 
