@@ -16,8 +16,11 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.graphics.SurfaceTexture;
+import android.view.GestureDetector;
+import android.view.ScaleGestureDetector;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -31,11 +34,17 @@ import android.widget.Toast;
 
 import java.util.List;
 
-public class MainActivity extends Activity implements StreamService.Listener, SurfaceHolder.Callback {
+public class MainActivity extends Activity implements StreamService.Listener, TextureView.SurfaceTextureListener {
 
     private StreamService service;
     private boolean bound;
-    private SurfaceView surfaceView;
+    private TextureView surfaceView;
+
+    // pinch-to-zoom state (applied as a view transform on the TextureView)
+    private static final float MAX_ZOOM = 6f, DOUBLE_TAP_ZOOM = 2.5f;
+    private float zoom = 1f, panX = 0f, panY = 0f;
+    private ScaleGestureDetector scaleDetector;
+    private GestureDetector gestureDetector;
     private FrameLayout videoBox;
     private TextView statusText, nightBtn, muteBtn, talkBtn;
     private ProgressBar level;
@@ -132,8 +141,8 @@ public class MainActivity extends Activity implements StreamService.Listener, Su
 
         // video area
         videoBox = new FrameLayout(this);
-        surfaceView = new SurfaceView(this);
-        surfaceView.getHolder().addCallback(this);
+        surfaceView = new TextureView(this);
+        surfaceView.setSurfaceTextureListener(this);
         videoBox.addView(surfaceView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         videoBox.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
@@ -142,12 +151,7 @@ public class MainActivity extends Activity implements StreamService.Listener, Su
                 if (r - l != or - ol || b - t != ob - ot) fitVideo();
             }
         });
-        videoBox.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-            }
-        });
+        setupZoomGestures();
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
@@ -328,6 +332,84 @@ public class MainActivity extends Activity implements StreamService.Listener, Su
         };
     }
 
+    /* ---------------- pinch-to-zoom / pan ---------------- */
+
+    private void setupZoomGestures() {
+        scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector d) {
+                zoomAround(zoom * d.getScaleFactor(), d.getFocusX(), d.getFocusY());
+                return true;
+            }
+        });
+        gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(MotionEvent e) {
+                return true;
+            }
+
+            @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
+                controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
+                if (zoom > 1.01f) resetZoom();
+                else zoomAround(DOUBLE_TAP_ZOOM, e.getX(), e.getY());
+                return true;
+            }
+
+            @Override
+            public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
+                if (zoom <= 1.01f || scaleDetector.isInProgress()) return false;
+                panX -= dx;
+                panY -= dy;
+                applyZoom();
+                return true;
+            }
+        });
+        videoBox.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                scaleDetector.onTouchEvent(e);
+                gestureDetector.onTouchEvent(e);
+                return true;
+            }
+        });
+    }
+
+    /** Zoom to newZoom keeping the point under (fx, fy) (videoBox coordinates) fixed. */
+    private void zoomAround(float newZoom, float fx, float fy) {
+        newZoom = Math.max(1f, Math.min(MAX_ZOOM, newZoom));
+        float cx = fx - videoBox.getWidth() / 2f, cy = fy - videoBox.getHeight() / 2f;
+        float k = newZoom / zoom;
+        panX = cx - (cx - panX) * k;
+        panY = cy - (cy - panY) * k;
+        zoom = newZoom;
+        applyZoom();
+    }
+
+    private void resetZoom() {
+        zoom = 1f;
+        panX = panY = 0f;
+        applyZoom();
+    }
+
+    /** Clamp pan so the zoomed video always covers the area it can, then apply. */
+    private void applyZoom() {
+        float sw = surfaceView.getWidth() * zoom, sh = surfaceView.getHeight() * zoom;
+        float maxX = Math.max(0f, (sw - videoBox.getWidth()) / 2f);
+        float maxY = Math.max(0f, (sh - videoBox.getHeight()) / 2f);
+        panX = Math.max(-maxX, Math.min(maxX, panX));
+        panY = Math.max(-maxY, Math.min(maxY, panY));
+        surfaceView.setScaleX(zoom);
+        surfaceView.setScaleY(zoom);
+        surfaceView.setTranslationX(panX);
+        surfaceView.setTranslationY(panY);
+    }
+
     private void fitVideo() {
         int bw = videoBox.getWidth(), bh = videoBox.getHeight();
         if (bw == 0 || bh == 0 || videoW == 0 || videoH == 0) return;
@@ -339,6 +421,7 @@ public class MainActivity extends Activity implements StreamService.Listener, Su
             p.height = h;
             p.gravity = Gravity.CENTER;
             surfaceView.setLayoutParams(p);
+            surfaceView.post(new Runnable() { public void run() { applyZoom(); } });
         }
     }
 
@@ -405,24 +488,29 @@ public class MainActivity extends Activity implements StreamService.Listener, Su
         }
     }
 
-    /* ---------------- SurfaceHolder ---------------- */
+    /* ---------------- TextureView surface ---------------- */
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        pendingSurface = holder.getSurface();
+    public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+        pendingSurface = new Surface(st);
         surfaceReady = true;
         if (service != null) service.setSurface(pendingSurface);
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+    public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
     }
 
     @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
         surfaceReady = false;
-        pendingSurface = null;
         if (service != null) service.setSurface(null);
+        pendingSurface = null;
+        return true;
+    }
+
+    @Override
+    public void onSurfaceTextureUpdated(SurfaceTexture st) {
     }
 
     /* ---------------- StreamService.Listener ---------------- */

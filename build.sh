@@ -12,7 +12,7 @@ echo "== resources"
 aapt2 compile --dir res -o "$OUT/res/res.zip"
 aapt2 link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
   --java "$OUT/gen" "$OUT/res/res.zip" --min-sdk-version 23 --target-sdk-version 30 \
-  --version-code 3 --version-name 3.0
+  --version-code 5 --version-name 5.0
 
 echo "== java"
 javac -source 8 -target 8 -encoding UTF-8 -Xlint:-options -bootclasspath "$ANDROID_JAR" \

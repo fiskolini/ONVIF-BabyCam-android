@@ -11,6 +11,7 @@ A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local 
 | Live video | RTSP (H.264), hardware decoding |
 | Sound | RTSP audio (G.711 / AAC / L16), with a volume boost and a sound-level meter |
 | **Sound with the screen locked** | Foreground service with wake lock and Wi-Fi lock. Audio keeps playing when the screen is locked or the app is in the background. Video decoding pauses until you return. |
+| Zoom | Pinch to zoom (up to 6×), drag to move around, double-tap to zoom in / reset. Single tap hides the controls. |
 | Pan / tilt | ONVIF PTZ: hold an arrow to move, ⌂ = home, "Positions…" = saved presets |
 | Night vision | ONVIF Imaging IR-cut filter: Auto / Night (IR) / Day (colour), with a PTZ IR-lamp fallback |
 | Talk | Hold to talk over the ONVIF backchannel. On cameras without one (like the CAM-PT2 today), the button hands over to eWeLink (see below). |
