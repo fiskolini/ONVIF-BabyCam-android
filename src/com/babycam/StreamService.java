@@ -18,30 +18,33 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 
-import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
- * Foreground service that owns the camera connection. Audio keeps playing while
- * the screen is off or the app is in background; video is decoded only while
- * the activity provides a Surface.
+ * Foreground service that owns the camera connections (one {@link CameraSession} per
+ * camera). Audio of every camera keeps playing while the screen is off or the app is
+ * in background; video is decoded only for cameras the activity gives a Surface.
  */
-public class StreamService extends Service {
+public class StreamService extends Service implements CameraSession.Owner {
     private static final String TAG = "BabyCamService";
     public static final String ACTION_START = "com.babycam.START";
     public static final String ACTION_STOP = "com.babycam.STOP";
     public static final String ACTION_MUTE = "com.babycam.MUTE";
     public static final String ACTION_RESTART = "com.babycam.RESTART";
     private static final int NOTIF_ID = 1;
+    private static final long ALARM_AFTER_MS = 20000;
 
+    /** Events for the activity, always delivered on the main thread. */
     public interface Listener {
-        void onStatus(String text, boolean live);
-        void onLevel(float level);
-        void onVideoSize(int w, int h);
-        void onTalkState(boolean active, String error);
-        void onMuteChanged(boolean muted);
+        /** The list of cameras changed (settings saved, service restarted). */
+        void onCamerasChanged();
+        void onStatus(int cam, String text, boolean live);
+        void onLevel(int cam, float level);
+        void onVideoSize(int cam, int w, int h);
+        void onTalkState(int cam, boolean active, String error);
+        void onMuteChanged(int cam, boolean muted);
+        void onAllMutedChanged(boolean muted);
     }
 
     public interface ResultCallback<T> {
@@ -54,30 +57,29 @@ public class StreamService extends Service {
 
     private final IBinder binder = new LocalBinder();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService onvifExec = Executors.newSingleThreadExecutor();
 
     private volatile Listener listener;
     private volatile boolean wantRunning;
-    private volatile int generation;
-    private volatile boolean live;
-    private volatile String status = "Idle";
-    private volatile boolean muted;
-    private volatile Surface surface;
-    private volatile int videoW, videoH;
-
-    private Thread streamThread;
-    private volatile RtspClient client;
-    private volatile VideoDecoder video;
-    private volatile AudioPlayer audio;
-    private Talkback talk;
-    private Onvif onvif;
-    private Config cfg;
+    private volatile List<CameraSession> sessions = new ArrayList<CameraSession>();
+    private final Surface[] surfaces = new Surface[Config.MAX_CAMERAS];
+    private volatile boolean allMuted;
+    private boolean alertOnDisconnect = true;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private long lostSince = 0;
-    private boolean everLive = false;
     private ToneGenerator tone;
+
+    private final CameraSession.ResultPoster poster = new CameraSession.ResultPoster() {
+        @Override
+        public <T> void post(final ResultCallback<T> cb, final T value, final String err) {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    cb.onResult(value, err);
+                }
+            });
+        }
+    };
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -98,7 +100,7 @@ public class StreamService extends Service {
             return START_STICKY;
         }
         if (ACTION_MUTE.equals(action)) {
-            setMuted(!muted);
+            setAllMuted(!allMuted);
             return START_STICKY;
         }
         startStreaming();
@@ -108,7 +110,7 @@ public class StreamService extends Service {
     @Override
     public void onDestroy() {
         stopStreaming();
-        onvifExec.shutdownNow();
+        for (CameraSession s : sessions) s.shutdown();
         super.onDestroy();
     }
 
@@ -116,51 +118,104 @@ public class StreamService extends Service {
 
     public void setListener(Listener l) {
         listener = l;
-        if (l != null) {
-            l.onStatus(status, live);
-            l.onMuteChanged(muted);
-            if (videoW > 0) l.onVideoSize(videoW, videoH);
+        if (l == null) return;
+        l.onCamerasChanged();
+        l.onAllMutedChanged(allMuted);
+        for (CameraSession s : sessions) {
+            l.onStatus(s.index, s.status(), s.isLive());
+            l.onMuteChanged(s.index, s.isMuted());
+            if (s.videoWidth() > 0) l.onVideoSize(s.index, s.videoWidth(), s.videoHeight());
         }
     }
 
     public boolean isRunning() { return wantRunning; }
 
-    public boolean isMuted() { return muted; }
+    public int cameraCount() { return sessions.size(); }
 
-    public void setSurface(Surface s) {
-        surface = s;
-        VideoDecoder v = video;
-        if (v != null) v.setSurface(s);
+    public String cameraName(int cam) {
+        CameraSession s = session(cam);
+        return s != null ? s.name() : "Camera " + (cam + 1);
     }
 
-    public void setMuted(boolean m) {
-        muted = m;
-        AudioPlayer a = audio;
-        if (a != null) a.setMuted(m);
+    public boolean isLive(int cam) {
+        CameraSession s = session(cam);
+        return s != null && s.isLive();
+    }
+
+    public String status(int cam) {
+        CameraSession s = session(cam);
+        return s != null ? s.status() : "";
+    }
+
+    public boolean talkViaEwelink(int cam) {
+        CameraSession s = session(cam);
+        return s != null && s.cfg.talkViaEwelink;
+    }
+
+    public void setTalkViaEwelink(int cam, boolean v) {
+        CameraSession s = session(cam);
+        if (s != null) s.cfg.talkViaEwelink = v;
+        Config.setTalkViaEwelink(this, cam, v);
+    }
+
+    /** Gives camera {@code cam} somewhere to draw video, or null to stop decoding it. */
+    public void setSurface(int cam, Surface s) {
+        if (cam < 0 || cam >= surfaces.length) return;
+        surfaces[cam] = s;
+        CameraSession cs = session(cam);
+        if (cs != null) cs.setSurface(s);
+    }
+
+    public boolean isMuted(int cam) {
+        CameraSession s = session(cam);
+        return s != null && s.isMuted();
+    }
+
+    /** Mutes one camera. Remembered across restarts. */
+    public void setMuted(final int cam, final boolean m) {
+        CameraSession s = session(cam);
+        if (s == null) return;
+        s.setMuted(m);
+        s.cfg.muted = m;
+        Config.setMuted(this, cam, m);
         updateNotification();
         final Listener l = listener;
-        if (l != null) main.post(new Runnable() { public void run() { l.onMuteChanged(muted); } });
+        if (l != null) main.post(new Runnable() { public void run() { l.onMuteChanged(cam, m); } });
+    }
+
+    public boolean isAllMuted() { return allMuted; }
+
+    /** Mutes every camera at once (notification button, grid). Not remembered. */
+    public void setAllMuted(final boolean m) {
+        allMuted = m;
+        for (CameraSession s : sessions) s.setAllMuted(m);
+        updateNotification();
+        final Listener l = listener;
+        if (l != null) main.post(new Runnable() { public void run() { l.onAllMutedChanged(m); } });
     }
 
     public synchronized void startStreaming() {
-        cfg = Config.load(this);
         startForeground(NOTIF_ID, buildNotification());
         if (wantRunning) return;
-        if (!cfg.isConfigured()) {
-            setStatus("Not configured — open Settings", false);
+        alertOnDisconnect = Config.alertOnDisconnect(this);
+        for (CameraSession old : sessions) old.shutdown(); // replaced below
+        List<Config> cfgs = Config.loadAll(this);
+        List<CameraSession> list = new ArrayList<CameraSession>();
+        for (int i = 0; i < cfgs.size(); i++) {
+            CameraSession s = new CameraSession(i, cfgs.get(i), this);
+            s.setAllMuted(allMuted);
+            s.setSurface(surfaces[i]);
+            list.add(s);
+        }
+        sessions = list;
+        notifyCamerasChanged();
+        if (!Config.isConfigured(this)) {
+            updateNotification();
             return;
         }
         wantRunning = true;
         acquireLocks();
-        onvif = null;
-        final int gen = ++generation;
-        streamThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                streamLoop(gen);
-            }
-        }, "rtsp-stream");
-        streamThread.start();
+        for (CameraSession s : list) s.start();
         main.removeCallbacks(watchdog);
         main.postDelayed(watchdog, 5000);
     }
@@ -173,289 +228,65 @@ public class StreamService extends Service {
 
     public synchronized void stopStreaming() {
         wantRunning = false;
-        generation++;
         main.removeCallbacks(watchdog);
-        stopTalk();
-        RtspClient c = client;
-        if (c != null) { c.teardown(); c.close(); }
-        if (streamThread != null) streamThread.interrupt();
-        streamThread = null;
+        stopAlarm();
+        for (CameraSession s : sessions) s.stop();
         releaseLocks();
-        live = false;
-        setStatus("Stopped", false);
-    }
-
-    /* ---------------- streaming ---------------- */
-
-    private boolean alive(int gen) {
-        return wantRunning && gen == generation;
-    }
-
-    private void streamLoop(final int gen) {
-        int backoff = 2;
-        while (alive(gen)) {
-            RtspClient c = null;
-            VideoDecoder v = null;
-            AudioPlayer a = null;
-            try {
-                setStatus("Connecting…", false);
-                c = new RtspClient(cfg.effectiveRtspUrl(), cfg.user, cfg.pass);
-                client = c;
-                c.connect(8000);
-                RtspClient.Sdp sdp = c.describe(false);
-                RtspClient.Sdp.Media vm = null, am = null;
-                // We did not ask for the backchannel, but some cameras label normal tracks
-                // "sendonly" (server's view), so prefer non-sendonly and fall back to any.
-                for (RtspClient.Sdp.Media m : sdp.media) {
-                    if (vm == null && "video".equals(m.type) && "H264".equals(m.codec)) vm = m;
-                    if (am == null && "audio".equals(m.type) && !m.isBackchannel()) am = m;
-                }
-                if (am == null) {
-                    for (RtspClient.Sdp.Media m : sdp.media) if ("audio".equals(m.type)) { am = m; break; }
-                }
-                String audioNote = "";
-                if (am != null && !AudioPlayer.isSupported(am.codec)) {
-                    audioNote = " (audio codec " + am.codec + " not supported)";
-                    am = null;
-                }
-                if (vm == null && am == null) throw new IOException("No playable H.264 video or audio in stream");
-                final int vch = 0, ach = 2;
-                if (vm != null) c.setup(sdp, vm, vch, false);
-                if (am != null) c.setup(sdp, am, ach, false);
-                c.play(false);
-                c.setReadTimeout(10000);
-
-                if (vm != null) {
-                    v = new VideoDecoder(new VideoDecoder.SizeListener() {
-                        @Override
-                        public void onVideoSize(final int w, final int h) {
-                            videoW = w;
-                            videoH = h;
-                            final Listener l = listener;
-                            if (l != null) main.post(new Runnable() { public void run() { l.onVideoSize(w, h); } });
-                        }
-                    });
-                    v.setSprop(vm.fmtp.get("sprop-parameter-sets"));
-                    v.setSurface(surface);
-                    v.start();
-                    video = v;
-                }
-                if (am != null) {
-                    a = new AudioPlayer(am.codec, am.clockRate, am.channels, am.fmtp.get("config"),
-                            new AudioPlayer.LevelListener() {
-                                @Override
-                                public void onLevel(final float level) {
-                                    final Listener l = listener;
-                                    if (l != null) main.post(new Runnable() { public void run() { l.onLevel(level); } });
-                                }
-                            });
-                    a.setMuted(muted);
-                    a.setGain(cfg.gain);
-                    a.start();
-                    audio = a;
-                }
-                backoff = 2;
-                everLive = true;
-                lostSince = 0;
-                stopAlarm();
-                setStatus((am != null ? "Live" : "Live (no audio)") + audioNote, true);
-
-                final VideoDecoder fv = v;
-                final AudioPlayer fa = a;
-                final RtspClient fc = c;
-                final int vChan = vm != null ? vch : -1;
-                final int aChan = am != null ? ach : -1;
-                final long kaInterval = Math.max(10, Math.min(30, c.getSessionTimeout() / 2)) * 1000L;
-                final long[] lastKa = {SystemClock.elapsedRealtime()};
-                c.readLoop(new RtspClient.PacketListener() {
-                    @Override
-                    public void onRtp(int channel, byte[] buf, int off, int len) {
-                        if (channel == vChan && fv != null) fv.onRtp(buf, off, len);
-                        else if (channel == aChan && fa != null) fa.onRtp(buf, off, len);
-                        long now = SystemClock.elapsedRealtime();
-                        if (now - lastKa[0] > kaInterval) {
-                            lastKa[0] = now;
-                            try { fc.sendKeepAlive(); } catch (IOException ignored) {}
-                        }
-                    }
-                });
-            } catch (Exception e) {
-                if (alive(gen)) {
-                    Log.w(TAG, "stream error", e);
-                    String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                    if (e instanceof RtspClient.RtspException && ((RtspClient.RtspException) e).status == 401) {
-                        msg = "Wrong username/password";
-                    }
-                    setStatus("Disconnected: " + msg + " — retrying in " + backoff + "s", false);
-                }
-            } finally {
-                if (v != null) v.stop();
-                if (a != null) a.stop();
-                if (video == v) video = null;
-                if (audio == a) audio = null;
-                if (c != null) c.close();
-                if (client == c) client = null;
-                if (alive(gen)) {
-                    if (live || lostSince == 0) lostSince = SystemClock.elapsedRealtime();
-                    live = false;
-                }
-            }
-            if (!alive(gen)) break;
-            try { Thread.sleep(backoff * 1000L); } catch (InterruptedException ie) { break; }
-            backoff = Math.min(backoff * 2, 15);
+        final Listener l = listener;
+        for (final CameraSession s : sessions) {
+            if (l != null) main.post(new Runnable() { public void run() { l.onStatus(s.index, "Stopped", false); } });
         }
     }
 
-    /** Beeps if the camera has been unreachable for >20 s (baby-monitor safety). */
-    private final Runnable watchdog = new Runnable() {
-        @Override
-        public void run() {
-            if (!wantRunning) return;
-            if (!live && everLive && cfg != null && cfg.alertOnDisconnect && lostSince > 0
-                    && SystemClock.elapsedRealtime() - lostSince > 20000) {
-                try {
-                    if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_ALARM, 80);
-                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 600);
-                } catch (Exception ignored) {
-                }
-                main.postDelayed(this, 10000);
-            } else {
-                main.postDelayed(this, 5000);
-            }
-        }
-    };
-
-    private void stopAlarm() {
-        if (tone != null) try { tone.stopTone(); } catch (Exception ignored) {}
+    private CameraSession session(int cam) {
+        List<CameraSession> list = sessions;
+        return cam >= 0 && cam < list.size() ? list.get(cam) : null;
     }
 
-    /* ---------------- talk ---------------- */
-
-    public synchronized void startTalk() {
-        if (talk != null || cfg == null) return;
-        AudioPlayer a = audio;
-        if (a != null) a.setDucked(true); // avoid echo / feedback while talking
-        talk = new Talkback(cfg.effectiveRtspUrl(), cfg.user, cfg.pass, new Talkback.Callback() {
-            @Override
-            public void onTalkState(final boolean active, final String error) {
-                if (!active) {
-                    AudioPlayer ap = audio;
-                    if (ap != null) ap.setDucked(false);
-                    synchronized (StreamService.this) { talk = null; }
-                }
-                final Listener l = listener;
-                if (l != null) main.post(new Runnable() { public void run() { l.onTalkState(active, error); } });
-            }
-        });
-        talk.start();
+    private void notifyCamerasChanged() {
+        final Listener l = listener;
+        if (l != null) main.post(new Runnable() { public void run() { l.onCamerasChanged(); } });
     }
 
-    public synchronized void stopTalk() {
-        if (talk != null) {
-            talk.stop();
-        }
-        AudioPlayer a = audio;
-        if (a != null) a.setDucked(false);
-    }
+    /* ---------------- CameraSession.Owner ---------------- */
 
-    /* ---------------- ONVIF (PTZ / night mode) ---------------- */
-
-    private Onvif onvif() throws IOException {
-        if (onvif == null || !onvif.isInitialized()) {
-            Config c = cfg != null ? cfg : Config.load(this);
-            Onvif o = new Onvif(c.onvifHost(), c.onvifPort, c.user, c.pass);
-            o.init(c.stream);
-            onvif = o;
-        }
-        return onvif;
-    }
-
-    public void ptzMove(final float x, final float y) {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    float s = cfg != null ? cfg.ptzSpeed : 0.5f;
-                    onvif().continuousMove(x * s, y * s);
-                } catch (Exception e) {
-                    onvif = null;
-                    toastError("Move failed: " + e.getMessage());
-                }
-            }
-        });
-    }
-
-    public void ptzStop() {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    onvif().stop();
-                } catch (Exception e) {
-                    onvif = null;
-                }
-            }
-        });
-    }
-
-    public void getPresets(final ResultCallback<List<Onvif.Preset>> cb) {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                List<Onvif.Preset> r = null;
-                String err = null;
-                try { r = onvif().getPresets(); } catch (Exception e) { onvif = null; err = e.getMessage(); }
-                post(cb, r, err);
-            }
-        });
-    }
-
-    public void gotoPreset(final String token) {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (token == null) onvif().gotoHome(); else onvif().gotoPreset(token);
-                } catch (Exception e) {
-                    onvif = null;
-                    toastError("Preset failed: " + e.getMessage());
-                }
-            }
-        });
-    }
-
-    public void getNightMode(final ResultCallback<String> cb) {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                String r = null, err = null;
-                try { r = onvif().getIrCut(); } catch (Exception e) { onvif = null; err = e.getMessage(); }
-                post(cb, r, err);
-            }
-        });
-    }
-
-    public void setNightMode(final String mode, final ResultCallback<String> cb) {
-        onvifExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                String err = null;
-                try { onvif().setIrCut(mode); } catch (Exception e) { onvif = null; err = e.getMessage(); }
-                post(cb, mode, err);
-            }
-        });
-    }
-
-    private <T> void post(final ResultCallback<T> cb, final T value, final String err) {
+    @Override
+    public void onSessionStatus(final CameraSession s) {
+        final String text = s.status();
+        final boolean live = s.isLive();
+        if (live) stopAlarmIfAllBack();
         main.post(new Runnable() {
             @Override
             public void run() {
-                cb.onResult(value, err);
+                Listener l = listener;
+                if (l != null && isCurrent(s)) l.onStatus(s.index, text, live);
+                updateNotification();
             }
         });
     }
 
-    private void toastError(final String msg) {
+    @Override
+    public void onSessionLevel(final CameraSession s, final float level) {
+        final Listener l = listener;
+        if (l != null) main.post(new Runnable() { public void run() { if (isCurrent(s)) l.onLevel(s.index, level); } });
+    }
+
+    @Override
+    public void onSessionVideoSize(final CameraSession s, final int w, final int h) {
+        final Listener l = listener;
+        if (l != null) main.post(new Runnable() { public void run() { if (isCurrent(s)) l.onVideoSize(s.index, w, h); } });
+    }
+
+    @Override
+    public void onSessionTalkState(final CameraSession s, final boolean active, final String error) {
+        if (!active) setDuckedAll(false);
+        final Listener l = listener;
+        if (l != null) main.post(new Runnable() { public void run() { l.onTalkState(s.index, active, error); } });
+    }
+
+    @Override
+    public void onSessionError(CameraSession s, final String message) {
+        final String msg = s.name() + ": " + message;
         main.post(new Runnable() {
             @Override
             public void run() {
@@ -464,19 +295,127 @@ public class StreamService extends Service {
         });
     }
 
-    /* ---------------- status / notification / locks ---------------- */
+    private boolean isCurrent(CameraSession s) {
+        return session(s.index) == s;
+    }
 
-    private void setStatus(final String s, final boolean isLive) {
-        status = s;
-        live = isLive;
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                Listener l = listener;
-                if (l != null) l.onStatus(s, isLive);
+    /* ---------------- watchdog ---------------- */
+
+    /** Beeps while any camera has been unreachable for >20 s (baby-monitor safety). */
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!wantRunning) return;
+            if (alertOnDisconnect && longestOffline() != null) {
+                try {
+                    if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_ALARM, 80);
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 600);
+                } catch (Exception ignored) {
+                }
                 updateNotification();
+                main.postDelayed(this, 10000);
+            } else {
+                main.postDelayed(this, 5000);
             }
-        });
+        }
+    };
+
+    /** The camera that has been down the longest, past the alarm delay, or null. */
+    private CameraSession longestOffline() {
+        long now = SystemClock.elapsedRealtime();
+        CameraSession worst = null;
+        for (CameraSession s : sessions) {
+            if (!s.isLive() && s.everLive && s.lostSince > 0 && now - s.lostSince > ALARM_AFTER_MS) {
+                if (worst == null || s.lostSince < worst.lostSince) worst = s;
+            }
+        }
+        return worst;
+    }
+
+    private void stopAlarmIfAllBack() {
+        if (longestOffline() == null) stopAlarm();
+    }
+
+    private void stopAlarm() {
+        if (tone != null) try { tone.stopTone(); } catch (Exception ignored) {}
+    }
+
+    /* ---------------- talk ---------------- */
+
+    /** Talks to one camera. Every camera's sound is turned down meanwhile to avoid echo. */
+    public synchronized void startTalk(int cam) {
+        CameraSession target = session(cam);
+        if (target == null) return;
+        for (CameraSession s : sessions) if (s != target) s.stopTalk();
+        setDuckedAll(true);
+        target.startTalk();
+    }
+
+    public synchronized void stopTalk() {
+        for (CameraSession s : sessions) s.stopTalk();
+        setDuckedAll(false);
+    }
+
+    private void setDuckedAll(boolean d) {
+        for (CameraSession s : sessions) s.setDucked(d);
+    }
+
+    /* ---------------- ONVIF (PTZ / night mode) ---------------- */
+
+    public void ptzMove(int cam, float x, float y) {
+        CameraSession s = session(cam);
+        if (s != null) s.ptzMove(x, y);
+    }
+
+    public void ptzStop(int cam) {
+        CameraSession s = session(cam);
+        if (s != null) s.ptzStop();
+    }
+
+    public void getPresets(int cam, ResultCallback<List<Onvif.Preset>> cb) {
+        CameraSession s = session(cam);
+        if (s != null) s.getPresets(cb, poster);
+    }
+
+    public void gotoPreset(int cam, String token) {
+        CameraSession s = session(cam);
+        if (s != null) s.gotoPreset(token);
+    }
+
+    public void getNightMode(int cam, ResultCallback<String> cb) {
+        CameraSession s = session(cam);
+        if (s != null) s.getNightMode(cb, poster);
+    }
+
+    public void setNightMode(int cam, String mode, ResultCallback<String> cb) {
+        CameraSession s = session(cam);
+        if (s != null) s.setNightMode(mode, cb, poster);
+    }
+
+    /* ---------------- notification / locks ---------------- */
+
+    /** "Live" for one camera; "3/4 live · Guest offline" for several. */
+    private String summary() {
+        List<CameraSession> list = sessions;
+        boolean any = false;
+        for (CameraSession s : list) any |= s.isConfigured();
+        if (!any) return "Not configured — open Settings";
+        if (!wantRunning) return "Stopped";
+        if (list.size() == 1) return list.get(0).status();
+        int live = 0;
+        List<String> down = new ArrayList<String>();
+        for (CameraSession s : list) {
+            if (s.isLive()) live++;
+            else down.add(s.name());
+        }
+        StringBuilder b = new StringBuilder();
+        b.append(live).append('/').append(list.size()).append(" live");
+        if (!down.isEmpty()) {
+            b.append(" · ");
+            for (int i = 0; i < down.size(); i++) b.append(i > 0 ? ", " : "").append(down.get(i));
+            b.append(" offline");
+        }
+        return b.toString();
     }
 
     private void updateNotification() {
@@ -520,18 +459,19 @@ public class StreamService extends Service {
                 new Intent(this, StreamService.class).setAction(ACTION_STOP), PI_FLAGS);
         PendingIntent pMute = PendingIntent.getService(this, 2,
                 new Intent(this, StreamService.class).setAction(ACTION_MUTE), PI_FLAGS);
+        String muteLabel = sessions.size() > 1 ? (allMuted ? "Unmute all" : "Mute all") : (allMuted ? "Unmute" : "Mute");
         Notification.Builder b = newBuilder()
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("BabyCam" + (muted ? " (muted)" : ""))
-                .setContentText(status)
+                .setContentTitle("BabyCam" + (allMuted ? " (muted)" : ""))
+                .setContentText(summary())
                 .setContentIntent(pOpen)
                 .setOngoing(true)
                 .setShowWhen(false)
                 .setPriority(Notification.PRIORITY_HIGH)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .addAction(0, muted ? "Unmute" : "Mute", pMute)
-                .addAction(0, "Stop", pStop);
+                .addAction(0, muteLabel, pMute)
+                .addAction(0, sessions.size() > 1 ? "Stop all" : "Stop", pStop);
         return b.build();
     }
 

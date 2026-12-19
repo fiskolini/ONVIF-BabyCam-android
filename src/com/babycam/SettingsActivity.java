@@ -33,7 +33,12 @@ import java.util.Locale;
 
 public class SettingsActivity extends Activity {
 
-    private EditText host, port, user, pass, rtsp;
+    public static final String EXTRA_CAMERA = "camera";
+
+    private int cam = -1;                 // camera being edited; -1 = camera list
+    private Boolean detectedTalkViaEwelink; // result of the last test, applied on save
+    private LinearLayout list;
+    private EditText name, host, port, user, pass, rtsp;
     private RadioButton mainStream, subStream;
     private SeekBar gain, speed;
     private TextView gainLabel, speedLabel, log;
@@ -43,15 +48,134 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        setTitle("BabyCam settings");
-        Config c = Config.load(this);
+        cam = getIntent().getIntExtra(EXTRA_CAMERA, -1);
+        if (cam < 0) {
+            buildCameraList();
+            if (Config.count(this) == 0) editCamera(0);
+        } else {
+            buildCameraForm();
+        }
+    }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (cam < 0) refreshCameraList();
+    }
+
+    private LinearLayout page() {
         ScrollView sv = new ScrollView(this);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
         l.setPadding(pad, pad, pad, pad);
         sv.addView(l);
+        setContentView(sv);
+        return l;
+    }
+
+    /* ---------------- camera list ---------------- */
+
+    private void buildCameraList() {
+        setTitle("BabyCam settings");
+        LinearLayout l = page();
+        l.addView(label("Cameras"));
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        l.addView(list);
+
+        alert = new CheckBox(this);
+        alert.setText("Beep if a camera connection is lost for more than 20 s");
+        alert.setChecked(Config.alertOnDisconnect(this));
+        alert.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                Config.setAlertOnDisconnect(SettingsActivity.this, on);
+                restartService();
+            }
+        });
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = dp(16);
+        l.addView(alert, alp);
+
+        Button battery = new Button(this);
+        battery.setText("Allow running in background (battery)");
+        battery.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestBatteryExemption();
+            }
+        });
+        l.addView(battery);
+    }
+
+    private void refreshCameraList() {
+        if (list == null) return;
+        list.removeAllViews();
+        List<Config> cams = Config.loadAll(this);
+        for (int i = 0; i < cams.size(); i++) {
+            Config c = cams.get(i);
+            final int index = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(14), dp(10), dp(14), dp(10));
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(Ui.TILE);
+            bg.setCornerRadius(dp(12));
+            row.setBackground(bg);
+            TextView title = new TextView(this);
+            title.setText(c.displayName(i) + "  ›");
+            title.setTextColor(Ui.TEXT);
+            title.setTextSize(16);
+            row.addView(title);
+            TextView sub = new TextView(this);
+            String where = c.host.length() > 0 ? c.host : c.effectiveRtspUrl().replaceAll("//[^@/]*@", "//");
+            sub.setText(where + " · " + (c.stream == 1 ? "Low" : "HD") + (c.muted ? " · sound off" : ""));
+            sub.setTextColor(Ui.SUBTEXT);
+            sub.setTextSize(13);
+            row.addView(sub);
+            row.setClickable(true);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    editCamera(index);
+                }
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            p.bottomMargin = dp(8);
+            list.addView(row, p);
+        }
+        Button add = new Button(this);
+        final int n = cams.size();
+        add.setText(n < Config.MAX_CAMERAS ? "+ Add camera (" + n + " of " + Config.MAX_CAMERAS + ")"
+                : "4 of 4 cameras — remove one to add another");
+        add.setEnabled(n < Config.MAX_CAMERAS);
+        add.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                editCamera(n);
+            }
+        });
+        list.addView(add);
+    }
+
+    private void editCamera(int index) {
+        startActivity(new Intent(this, SettingsActivity.class).putExtra(EXTRA_CAMERA, index));
+    }
+
+    private void restartService() {
+        if (Config.isConfigured(this)) {
+            startService(new Intent(this, StreamService.class).setAction(StreamService.ACTION_RESTART));
+        }
+    }
+
+    /* ---------------- one camera ---------------- */
+
+    private void buildCameraForm() {
+        final boolean isNew = cam >= Config.count(this);
+        Config c = Config.load(this, cam);
+        setTitle(isNew ? "Add camera" : c.displayName(cam));
+        LinearLayout l = page();
 
         l.addView(note("1. In eWeLink: camera → Settings → More settings → ONVIF/RTSP → enable it. "
                 + "Note the IP, ONVIF port, username and password shown there.\n"
@@ -67,6 +191,8 @@ public class SettingsActivity extends Activity {
         });
         l.addView(discover);
 
+        name = field(l, "Name (e.g. Nursery)", c.name, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        name.setHint(c.displayName(cam));
         host = field(l, "Camera IP address", c.host, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         port = field(l, "ONVIF port", String.valueOf(c.onvifPort), InputType.TYPE_CLASS_NUMBER);
         user = field(l, "Username", c.user, InputType.TYPE_CLASS_TEXT);
@@ -113,11 +239,6 @@ public class SettingsActivity extends Activity {
         l.addView(speed);
         updateLabels();
 
-        alert = new CheckBox(this);
-        alert.setText("Beep if the camera connection is lost for more than 20 s");
-        alert.setChecked(c.alertOnDisconnect);
-        l.addView(alert);
-
         Button test = new Button(this);
         test.setText("Test & auto-detect");
         test.setOnClickListener(new View.OnClickListener() {
@@ -128,27 +249,30 @@ public class SettingsActivity extends Activity {
         });
         l.addView(test);
 
-        Button battery = new Button(this);
-        battery.setText("Allow running in background (battery)");
-        battery.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                requestBatteryExemption();
-            }
-        });
-        l.addView(battery);
-
         Button save = new Button(this);
         save.setText("Save & connect");
         save.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 save();
-                startService(new Intent(SettingsActivity.this, StreamService.class).setAction(StreamService.ACTION_RESTART));
+                restartService();
                 finish();
             }
         });
         l.addView(save);
+
+        if (!isNew) {
+            Button delete = new Button(this);
+            delete.setText("Remove this camera");
+            delete.setTextColor(Ui.RED);
+            delete.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    confirmRemove();
+                }
+            });
+            l.addView(delete);
+        }
 
         log = new TextView(this);
         log.setTextIsSelectable(true);
@@ -156,8 +280,23 @@ public class SettingsActivity extends Activity {
         log.setTextSize(12);
         log.setPadding(0, dp(12), 0, 0);
         l.addView(log);
+    }
 
-        setContentView(sv);
+    private void confirmRemove() {
+        new AlertDialog.Builder(this)
+                .setTitle("Remove " + Config.load(this, cam).displayName(cam) + "?")
+                .setMessage("Its settings are deleted. You can add it again later.")
+                .setPositiveButton("Remove", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        Config.remove(SettingsActivity.this, cam);
+                        if (Config.isConfigured(SettingsActivity.this)) restartService();
+                        else startService(new Intent(SettingsActivity.this, StreamService.class).setAction(StreamService.ACTION_STOP));
+                        finish();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private SeekBar.OnSeekBarChangeListener simpleSeek() {
@@ -203,7 +342,8 @@ public class SettingsActivity extends Activity {
     }
 
     private Config read() {
-        Config c = Config.load(this);
+        Config c = Config.load(this, cam);
+        c.name = name.getText().toString().trim();
         c.host = host.getText().toString().trim();
         try { c.onvifPort = Integer.parseInt(port.getText().toString().trim()); } catch (Exception e) { c.onvifPort = 80; }
         c.user = user.getText().toString().trim();
@@ -212,12 +352,12 @@ public class SettingsActivity extends Activity {
         c.stream = subStream.isChecked() ? 1 : 0;
         c.gain = 1f + gain.getProgress() / 10f;
         c.ptzSpeed = (speed.getProgress() + 1) / 10f;
-        c.alertOnDisconnect = alert.isChecked();
+        if (detectedTalkViaEwelink != null) c.talkViaEwelink = detectedTalkViaEwelink;
         return c;
     }
 
     private void save() {
-        read().save(this);
+        Config.save(this, cam, read());
         Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
     }
 
@@ -336,11 +476,11 @@ public class SettingsActivity extends Activity {
                         }
                     }
                     if (!ok) append("  Talk (ONVIF backchannel): not offered by this camera/firmware → Talk button will open eWeLink");
-                    Config.setTalkViaEwelink(SettingsActivity.this, !ok);
+                    detectedTalkViaEwelink = !ok;
                     r.close();
                 } catch (Exception e) {
                     append("  Talk (ONVIF backchannel): no — " + e.getMessage() + " → Talk button will open eWeLink");
-                    if (e instanceof RtspClient.RtspException) Config.setTalkViaEwelink(SettingsActivity.this, true);
+                    if (e instanceof RtspClient.RtspException) detectedTalkViaEwelink = true;
                 }
                 append("Done. Tap “Save & connect”.");
             }

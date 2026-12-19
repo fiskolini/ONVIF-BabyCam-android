@@ -8,6 +8,7 @@ A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local 
 
 | Feature | How |
 |---|---|
+| Multiple cameras | Up to 4. Sound from every camera plays at the same time. Chips on top switch the camera on screen (or swipe the video); the grid button shows all cameras at once, each with its own mute. |
 | Live video | RTSP (H.264), hardware decoding |
 | Sound | RTSP audio (G.711 / AAC / L16), with a volume boost and a sound-level meter |
 | **Sound with the screen locked** | Foreground service with wake lock and Wi-Fi lock. Audio keeps playing when the screen is locked or the app is in the background. Video decoding pauses until you return. |
@@ -15,7 +16,7 @@ A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local 
 | Pan / tilt | ONVIF PTZ: hold an arrow to move, ⌂ = home, "Positions…" = saved presets |
 | Night vision | ONVIF Imaging IR-cut filter: Auto / Night (IR) / Day (colour), with a PTZ IR-lamp fallback |
 | Talk | Hold to talk over the ONVIF backchannel. On cameras without one (like the CAM-PT2 today), the button hands over to eWeLink (see below). |
-| Safety | Beeps on the alarm channel if the camera has been unreachable for more than 20 s. Reconnects automatically. |
+| Safety | Beeps on the alarm channel if any camera has been unreachable for more than 20 s. Reconnects automatically. The notification shows which cameras are offline. |
 
 ## Screenshot
 
@@ -27,12 +28,14 @@ A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local 
 
 1. In **eWeLink**: camera → Settings → More settings → **ONVIF/RTSP** → enable it. Note the IP, ONVIF port, username and password. The camera needs firmware ≥ 1.0.5. It's best to give the camera a fixed IP (DHCP reservation) in your router.
 2. On the phone, allow installing from unknown sources and install `BabyCam.apk`.
-3. Open BabyCam → Settings → **Find camera on Wi-Fi** (or type the IP) → fill in user/password → **Test & auto-detect**.
+3. Open BabyCam → Settings → **Add camera** → **Find camera on Wi-Fi** (or type the IP) → fill in user/password → **Test & auto-detect**.
    The test log shows what the camera supports: PTZ, night-mode control and talk-back.
 4. **Allow running in background (battery)** → Allow. Then **Save & connect**.
 5. Lock the phone. Audio keeps playing. The notification has Mute and Stop buttons.
 
-Tips: keep the phone plugged in. Use "Low" stream quality if you mostly listen, because it uses less Wi-Fi and CPU. Volume keys control the playback volume.
+To add more cameras (up to 4), open Settings → **Add camera** and repeat step 3. Give each one a name, like "Nursery".
+
+Tips: keep the phone plugged in. With several cameras, set them to "Low" stream quality if the grid view stutters: older phones can't decode several HD streams at once. Use "Low" stream quality if you mostly listen, because it uses less Wi-Fi and CPU. Volume keys control the playback volume.
 
 ## New phones (Android 12–16)
 
@@ -67,5 +70,6 @@ With a regular Android SDK, set `ANDROID_JAR=$ANDROID_HOME/platforms/android-XX/
 - `AudioPlayer` – G.711/AAC/L16 → AudioTrack, gain, level meter, latency cap
 - `Talkback` – mic → G.711 → RTP backchannel
 - `Onvif` – SOAP client (WS-Security digest + HTTP digest), PTZ, presets, imaging, WS-Discovery
-- `StreamService` – foreground service, reconnect/backoff, watchdog alarm, notification
+- `CameraSession` – one camera's connection: reconnect/backoff, decoder, audio, ONVIF, talk
+- `StreamService` – foreground service holding up to 4 `CameraSession`s, watchdog alarm, notification
 - `MainActivity` / `SettingsActivity` – UI, built in code
