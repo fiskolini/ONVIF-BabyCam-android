@@ -18,11 +18,17 @@ A small Android app that uses a SONOFF CAM-PT2 as a baby monitor over the local 
 | Talk | Hold to talk over the ONVIF backchannel. On cameras without one (like the CAM-PT2 today), the button hands over to eWeLink (see below). |
 | Safety | Beeps on the alarm channel if any camera has been unreachable for more than 20 s. Reconnects automatically. The notification shows which cameras are offline. |
 
-## Screenshot
+## Screenshots
 
 <p align="center">
-  <img src="docs/screen.jpg" alt="BabyCam live view with sound, talk, night vision and pan/tilt controls" width="320">
+  <img src="docs/screen-portrait.png" alt="One camera selected: camera chips on top, live video, sound, talk and night vision buttons, and the pan/tilt pad" width="280">
+  &nbsp;&nbsp;
+  <img src="docs/screen-grid.png" alt="Grid view: four cameras at once, each with its own mute button and sound meter" width="280">
 </p>
+<p align="center">
+  <img src="docs/screen-landscape.png" alt="Landscape: live video on the left, pan/tilt pad and buttons in a scrolling column on the right" width="600">
+</p>
+<p align="center"><em>Mockups of the app's screens, with illustrated camera pictures.</em></p>
 
 ## Setup
 
