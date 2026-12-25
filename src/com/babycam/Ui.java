@@ -398,6 +398,8 @@ public final class Ui {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     active = zoneAt(e.getX(), e.getY());
+                    // a held arrow must not turn into a scroll of the controls around it
+                    if (active >= 0) getParent().requestDisallowInterceptTouchEvent(true);
                     if (active >= 0 && active < 4 && listener != null) listener.onMove(DIR[active][0], DIR[active][1], true);
                     if (active >= 0) performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
                     invalidate();

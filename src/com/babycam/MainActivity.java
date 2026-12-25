@@ -9,6 +9,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
@@ -29,6 +30,7 @@ import android.view.Window;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -79,7 +81,10 @@ public class MainActivity extends Activity implements StreamService.Listener {
     private Ui.CameraChip gridChip;
     private FrameLayout content;
     private LinearLayout focusPane, gridPane, gridRows, dots, controls;
-    private FrameLayout videoBox;
+    private FrameLayout videoBox, padBox;
+    private ScrollView sideScroll; // holds the controls in landscape
+    private Ui.DPad pad;
+    private boolean landscape, controlsShown = true;
     private TextView statusText;
     private ProgressBar levelBar;
     private Ui.Tile muteTile, talkTile, nightTile, stopTile, allSoundTile, gridStopTile;
@@ -193,10 +198,14 @@ public class MainActivity extends Activity implements StreamService.Listener {
         focusPane = new LinearLayout(this);
         focusPane.setOrientation(LinearLayout.VERTICAL);
 
-        // video area, 16:9
+        // video area: 16:9 in portrait, all the space beside the controls in landscape
         videoBox = new FrameLayout(this) {
             @Override
             protected void onMeasure(int wSpec, int hSpec) {
+                if (landscape) {
+                    super.onMeasure(wSpec, hSpec);
+                    return;
+                }
                 int w = MeasureSpec.getSize(wSpec);
                 super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(w * 9 / 16, MeasureSpec.EXACTLY));
             }
@@ -205,7 +214,15 @@ public class MainActivity extends Activity implements StreamService.Listener {
         videoBox.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
-                if (r - l != or - ol || b - t != ob - ot) fitFocusVideo();
+                if (r - l == or - ol && b - t == ob - ot) return;
+                // posted: layout requests made during a layout pass can get lost
+                videoBox.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        fitFocusVideo();
+                        applyZoom();
+                    }
+                });
             }
         });
         setupGestures();
@@ -224,7 +241,7 @@ public class MainActivity extends Activity implements StreamService.Listener {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5), Gravity.BOTTOM);
         lp.setMargins(dp(12), 0, dp(12), dp(8));
         videoBox.addView(levelBar, lp);
-        focusPane.addView(videoBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        focusPane.addView(videoBox);
 
         // page dots: which camera of how many
         dots = new LinearLayout(this);
@@ -265,8 +282,7 @@ public class MainActivity extends Activity implements StreamService.Listener {
         controls.addView(tileRow(muteTile, talkTile, nightTile));
         controls.addView(tileRow(presetsTile, settingsTile, stopTile));
 
-        Ui.DPad pad = new Ui.DPad(this);
-        pad.setMaxSize(dp(260));
+        pad = new Ui.DPad(this);
         pad.setListener(new Ui.PadListener() {
             @Override
             public void onMove(int dx, int dy, boolean pressed) {
@@ -280,14 +296,58 @@ public class MainActivity extends Activity implements StreamService.Listener {
                 if (service != null) service.gotoPreset(selected, null);
             }
         });
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        plp.topMargin = dp(16);
-        FrameLayout padBox = new FrameLayout(this);
+        padBox = new FrameLayout(this);
         padBox.addView(pad, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        controls.addView(padBox, plp);
 
-        focusPane.addView(controls, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        sideScroll = new ScrollView(this);
+        focusPane.addView(sideScroll);
+        applyOrientation(getResources().getConfiguration());
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        applyOrientation(c);
+    }
+
+    /**
+     * Portrait: video on top, controls below. Landscape: video on the left, controls in a
+     * scrolling column on the right, D-pad first so it is reachable without scrolling.
+     */
+    private void applyOrientation(Configuration c) {
+        landscape = c.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        final int match = ViewGroup.LayoutParams.MATCH_PARENT, wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        detach(controls);
+        detach(padBox);
+        focusPane.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams plp;
+        if (landscape) {
+            pad.setMaxSize(dp(190));
+            plp = new LinearLayout.LayoutParams(match, wrap);
+            plp.bottomMargin = dp(8);
+            controls.addView(padBox, 0, plp);
+            videoBox.setLayoutParams(new LinearLayout.LayoutParams(0, match, 1f));
+            int side = Math.min(dp(300), dp(c.screenWidthDp * 0.42f));
+            sideScroll.setLayoutParams(new LinearLayout.LayoutParams(side, match));
+            sideScroll.addView(controls, new FrameLayout.LayoutParams(match, wrap));
+            sideScroll.scrollTo(0, 0);
+        } else {
+            pad.setMaxSize(dp(260));
+            plp = new LinearLayout.LayoutParams(match, 0, 1f);
+            plp.topMargin = dp(16);
+            controls.addView(padBox, plp);
+            videoBox.setLayoutParams(new LinearLayout.LayoutParams(match, wrap));
+            focusPane.addView(controls, new LinearLayout.LayoutParams(match, 0, 1f));
+        }
+        showControls(controlsShown);
+        rebuildDots();
+    }
+
+    private void showControls(boolean show) {
+        controlsShown = show;
+        controls.setVisibility(show ? View.VISIBLE : View.GONE);
+        sideScroll.setVisibility(show && landscape ? View.VISIBLE : View.GONE);
     }
 
     private void buildGridPane() {
@@ -436,7 +496,7 @@ public class MainActivity extends Activity implements StreamService.Listener {
 
     private void rebuildDots() {
         dots.removeAllViews();
-        dots.setVisibility(camCount > 1 ? View.VISIBLE : View.GONE);
+        dots.setVisibility(camCount > 1 && !landscape ? View.VISIBLE : View.GONE);
         for (int i = 0; i < camCount; i++) {
             View d = new View(this);
             boolean on = i == selected;
@@ -581,7 +641,7 @@ public class MainActivity extends Activity implements StreamService.Listener {
 
             @Override
             public boolean onSingleTapConfirmed(MotionEvent e) {
-                controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                showControls(!controlsShown);
                 return true;
             }
 
@@ -838,6 +898,8 @@ public class MainActivity extends Activity implements StreamService.Listener {
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 int cam = selected;
+                // keep the hold when the finger drifts, instead of scrolling the landscape controls
+                if (e.getAction() == MotionEvent.ACTION_DOWN) v.getParent().requestDisallowInterceptTouchEvent(true);
                 if (service != null && service.talkViaEwelink(cam)) {
                     // This camera only talks through its own app: hand over to eWeLink.
                     if (e.getAction() == MotionEvent.ACTION_DOWN) v.setPressed(true);
